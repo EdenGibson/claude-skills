@@ -4,7 +4,9 @@
 > here don't silently alter every plan `improve` writes. **The executor-facing contract must stay in
 > sync between the two**: the `> Executor instructions` + drift-check block, the `## Status` field set
 > (`plan-executor` orders work by Priority/Effort/Depends-on), the `proof:*` tags on Done criteria,
-> the `evidence: motion` marker, and the `plans/README.md` row format. Diff against
+> the `evidence: motion` marker, the `plans/README.md` row format, and Scope's meaning (in-scope
+> is a floor, so no Done criterion pins the file list; synced 2026-12-03 after a red team found the
+> two templates telling the same executor opposite things). Diff against
 > `~/.claude/skills/improve/references/plan-template.md` before changing any of those; everything else
 > is this skill's to tune. (`## Research` lives only here. `## Design constraints` was mirrored into
 > `improve`'s template on 2026-08-01; it is *not* executor contract today — nothing in
@@ -84,6 +86,13 @@ in), then adds `planned`, removes `needs-triage`, and comments
 2–5 sentences. The problem, its concrete cost, and what improves when this
 lands. Written so the executor (and a human reviewer) understands the intent —
 intent is what lets a correct judgment call happen when a detail is off.
+
+## Open decisions
+
+**Required.** Write `None.` or list every product or design choice this plan depends on, each
+ending `Decided: <person>, YYYY-MM-DD` (never "executor" or "tbd"). An executor that meets an undecided product call stalls or guesses
+(plans 955 and 956 stalled; 1209's executor guessed and would have hidden every 403). Settle each
+one with the user before ship. `plan-number check` flags any line without `Decided:`.
 
 ## Current state
 
@@ -173,9 +182,15 @@ executor's environment. Skip the section otherwise.)
 
 ## Scope
 
-**In scope** (the only files you should modify):
+**In scope** (the files this change is known to need — a floor, not a ceiling):
 - `src/orders/api.ts`
 - `src/orders/api.test.ts` (create)
+
+Build this list from the callers, not from memory: grep every symbol the Steps change and list each
+file the change reaches, or say here why a caller is unaffected. `plan-number check` prints the
+candidates (`OUTSIDE-SCOPE`). If the executor finds one more file the change truly needs, it adds it
+and says why in the PR; that is not a STOP. Never put new logic in a file of 2000+ lines: the
+executor's PLACE stage blocks it, so name a new module instead (`LARGE-FILE`).
 
 **Out of scope** (do NOT touch, even though they look related):
 - `src/orders/legacy-api.ts` — deprecated path, scheduled for deletion;
@@ -198,7 +213,19 @@ What to do, precisely. Reference exact files/symbols. Include the target code
 shape when it's load-bearing (the pattern to produce, not necessarily every
 line).
 
+**Label every code block, in Steps and Test plan,** with a line that starts `**Required**` or `**Sketch**` within the three lines above it, because the executor follows a plan verbatim. A shell fence holding source code counts as code:
+
+- **Required** — code you ran (a repro test shown failing on main, a snippet you executed). The
+  executor copies it.
+- **Sketch** (binds behaviour, not shape) — everything else. The executor keeps the behaviour and
+  may change the shape. Untested code labelled Required is how 39 of 151 plans shipped a wrong
+  test, regex or snippet into the executor's hands.
+
 **Verify**: `<command>` → <expected output>
+
+**Operator-only steps** (a real device, a prod write, a Supabase dashboard) get `(operator-only)`
+in the step title and a mention in the `- **State**:` line, so the executor queues them instead of
+stalling on them.
 
 ### Step 2: ...
 
@@ -235,9 +262,18 @@ plan operator-only and say so in Status. (Measured: this stalled plan 283 at a m
 - [ ] `pnpm typecheck` exits 0 · proof:cmd
 - [ ] `pnpm test` exits 0; new tests for <X> exist and pass · proof:cmd
 - [ ] <the specific user-visible behavior this plan changes, stated as one assertion> · proof:behavior
-- [ ] `grep -rn "<old pattern>" src/` returns no matches · proof:cmd
-- [ ] No files outside the in-scope list are modified (`git status`) · proof:cmd
+- [ ] `grep -rn "<old pattern>" src/` returns no matches (3 on main today) · proof:cmd
 - [ ] This plan's own `## Status` section updated; `plans/README.md` NOT modified (it is generated — `git status` shows it clean) · proof:cmd
+
+**Every grep criterion carries its baseline.** Run it on `origin/main` before ship
+(`plan-number check` does) and write the count it prints today. A grep that already prints nothing
+on main proves nothing about this change: drop it, or label it `(regression guard)`. Run each grep
+against the plan's own Sketch code too: plan 899's Step 3 wrote the very string its Done grep
+forbade, and plan 1171's `moveButton` grep also matched `removeButton`.
+
+**Check behaviour, never the shape of the diff.** No criterion pins the changed-file list
+(`git status`, `git diff --name-only`), a literal call text, or an exact pass count. Those broke
+on 34 plans whose executors needed one more file or a better shape.
 
 **When `## Design constraints` is non-empty, at least one criterion must bind it** — a promise
 nothing checks is the failure mode this section exists to close. Prefer the mechanical form:
@@ -252,10 +288,19 @@ nothing checks is the failure mode this section exists to close. Prefer the mech
 Stop and report back (do not improvise) if:
 
 - The code at the locations in "Current state" doesn't match the excerpts
-  (the codebase has drifted since this plan was written).
+  (the codebase has drifted since this plan was written). Protects: the
+  diagnosis still describes the code being changed.
 - A step's verification fails twice after a reasonable fix attempt.
-- The fix appears to require touching an out-of-scope file.
-- You discover the assumption "<key assumption>" is false.
+  Protects: the executor never ships a guess.
+- The fix appears to require touching an Out of scope file. Protects:
+  <why that file is out of scope>.
+- You discover the assumption "<key assumption>" is false. Protects:
+  <the behaviour that assumption guards>.
+
+**Each STOP ends `Protects: <invariant>`**, so the executor can keep the point when the letter
+no longer fits. Read every STOP against every Step: a STOP that a Step must trip (plan 956) or
+that fires on normal behaviour (plan 1093's 60 s probe timeout) costs a full extra round. Stopped
+PRs had the highest median of any defect class, 8 commits (measured, 2026-12-03).
 
 ## Maintenance notes
 
@@ -303,7 +348,8 @@ Status values: TODO | IN PROGRESS | DONE | BLOCKED (with one-line reason) | REJE
 - Could a model that has never seen this repo execute this with only the plan file and the repo? If any step requires knowledge from the advisor session, inline that knowledge.
 - Is every verification a command with an expected result, not a judgment ("make sure it works")?
 - Does every step name exact files and symbols, not "the relevant module"?
-- Are the STOP conditions specific to this plan's actual risks, not boilerplate?
+- Are the STOP conditions specific to this plan's actual risks, each with `Protects:`, and none contradicted by a Step?
+- Did `plan-number check` run, and is every warning fixed or answered in the plan?
 - Would a reviewer reading only "Why this matters" + "Done criteria" understand what they're approving?
 - No secret values anywhere in the file — locations and credential types only.
 - "Planned at" SHA is filled in and the in-scope paths in the drift check match the Scope section.

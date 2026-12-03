@@ -906,3 +906,325 @@ test('issue: the dry run names both flags instead of promising a default', () =>
   assert.match(r.out, /--closes/);
   assert.match(r.out, /--related/);
 });
+
+// ------------------------------------------------------------------ check
+//
+// Why `check` exists (2026-12-03): 169 executor PRs from write-plan plans, classified. The top
+// plan defects were a Done grep or pinned code nobody ran, a file list that missed a caller,
+// logic pinned into a file the executor's PLACE stage refuses to grow (>=2000 lines), and a
+// Done criterion that pins the file list. Every one is visible at write time from origin/main.
+// Warn-only, like `research`: the loops ship unattended.
+
+/** Commit source files to origin/main in the fixture repo. */
+function seedFiles(work, files) {
+  for (const [p, content] of Object.entries(files)) {
+    mkdirSync(join(work, p, '..'), { recursive: true });
+    writeFileSync(join(work, p), content);
+  }
+  git(work, 'add', '-A');
+  git(work, 'commit', '-m', 'src');
+  git(work, 'push', 'origin', 'main');
+}
+
+function checkPlan({
+  scope = '- `src/app.ts`',
+  steps = '### Step 1: do it\n\nEdit `src/app.ts`.\n',
+  done = '- [ ] `pnpm test` exits 0',
+  stop = '- The test fails for another reason. Protects: the repro stays honest.',
+  decisions = 'None.',
+} = {}) {
+  return `# Plan 349: my plan
+
+## Research
+
+No external surface — checked library, API and version angles; none apply.
+
+## Open decisions
+
+${decisions}
+
+## Scope
+
+**In scope**:
+${scope}
+
+**Out of scope**:
+- \`src/other.ts\`
+
+## Steps
+
+${steps}
+
+## Done criteria
+
+${done}
+
+## STOP conditions
+
+${stop}
+`;
+}
+
+const BIG = Array.from({ length: 2100 }, (_, i) => `export const x${i} = ${i};`).join('\n') + '\n';
+
+test('check: a Done grep that already prints nothing on main is flagged', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'export const keep = 1;\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    done: '- [ ] `rg -n "oldName" src` prints nothing',
+  }));
+  const r = runFull(work, 'check', file);
+  assert.equal(r.status, 0, 'warn-only');
+  assert.match(r.err, /PASSES-ON-MAIN/);
+});
+
+test('check: a Done grep that matches on main reports its baseline, no warning', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'export const oldName = 1;\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    done: '- [ ] `rg -n "oldName" src` prints nothing',
+  }));
+  const r = runFull(work, 'check', file);
+  assert.doesNotMatch(r.err, /PASSES-ON-MAIN|BROKEN-GREP/);
+  assert.match(r.out, /1 line/);
+});
+
+test('check: a Done grep over a path that does not exist is flagged broken', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    done: '- [ ] `rg -n "x" nowhere/dir` prints nothing',
+  }));
+  assert.match(runFull(work, 'check', file).err, /BROKEN-GREP/);
+});
+
+test('check: an in-scope file of 2000+ lines on main is flagged', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': BIG });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan());
+  assert.match(runFull(work, 'check', file).err, /LARGE-FILE.*src\/app\.ts.*2100/);
+});
+
+test('check: a named path missing on main is flagged unless marked create', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    scope: '- `src/app.ts`\n- `src/typo.ts`\n- `src/fresh.ts` (create)',
+  }));
+  const err = runFull(work, 'check', file).err;
+  assert.match(err, /MISSING-PATH.*src\/typo\.ts/);
+  assert.doesNotMatch(err, /MISSING-PATH.*src\/fresh\.ts/);
+});
+
+test('check: a Done criterion that pins the changed-file list is flagged', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    done: '- [ ] `git diff --name-only origin/main` lists only the in-scope files',
+  }));
+  assert.match(runFull(work, 'check', file).err, /PINNED-FILE-LIST/);
+});
+
+test('check: an unlabelled code block in Steps is flagged; a Sketch label passes', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n' });
+  const code = '```ts\nexport const y = 2;\n```\n';
+  const bad = writePlanWithBody(work, 349, 'my-plan', checkPlan({ steps: `### Step 1\n\n${code}` }));
+  assert.match(runFull(work, 'check', bad).err, /UNLABELLED-CODE/);
+  const good = writePlanWithBody(work, 350, 'other-plan',
+    checkPlan({ steps: `### Step 1\n\n**Sketch** (binds behaviour, not shape):\n\n${code}` }));
+  assert.doesNotMatch(runFull(work, 'check', good).err, /UNLABELLED-CODE/);
+});
+
+test('check: a STOP condition with no invariant is flagged', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({ stop: '- Anything odd happens.' }));
+  assert.match(runFull(work, 'check', file).err, /STOP-NO-INVARIANT/);
+});
+
+test('check: a missing or unresolved Open decisions section is flagged', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n' });
+  const open = writePlanWithBody(work, 349, 'my-plan',
+    checkPlan({ decisions: '- Should the prompt show once or every time?' }));
+  assert.match(runFull(work, 'check', open).err, /OPEN-DECISIONS/);
+  const settled = writePlanWithBody(work, 350, 'other-plan',
+    checkPlan({ decisions: '- Show once. Decided: Eden, 2026-12-03.' }));
+  assert.doesNotMatch(runFull(work, 'check', settled).err, /OPEN-DECISIONS/);
+});
+
+test('check: a symbol the steps change that is used outside scope is listed', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, {
+    'src/app.ts': 'export function finishRecognition() {}\n',
+    'src/stream.ts': 'import { finishRecognition } from "./app";\nfinishRecognition();\n',
+  });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    steps: '### Step 1\n\nChange `finishRecognition()` in `src/app.ts`.\n',
+  }));
+  assert.match(runFull(work, 'check', file).err, /OUTSIDE-SCOPE[\s\S]*finishRecognition[\s\S]*src\/stream\.ts/);
+});
+
+test('check: a clean plan prints no warnings and exits 0', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n', 'src/other.ts': 'y\n' });
+  const r = runFull(work, 'check', writePlanWithBody(work, 349, 'my-plan', checkPlan()));
+  assert.equal(r.status, 0);
+  assert.doesNotMatch(r.err, /⚠/);
+  assert.match(r.out, /0 warnings/);
+});
+
+test('ship: runs the static check warn-only and still lands the plan', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({ stop: '- Anything odd.' }));
+  const r = runFull(work, 'ship', file);
+  assert.equal(r.status, 0);
+  assert.match(r.err, /STOP-NO-INVARIANT/);
+  assert.match(git(work, 'show', 'origin/main:plans/349-my-plan.md'), /# Plan 349/);
+});
+
+test('check: a Done criterion that keeps an operator-gated path untouched is not a pinned list', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n', 'src/other.ts': 'y\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    done: '- [ ] `git diff --name-only origin/main -- supabase` prints nothing · proof:cmd',
+  }));
+  assert.doesNotMatch(runFull(work, 'check', file).err, /PINNED-FILE-LIST/);
+});
+
+// ------------------------------------------------------------------ check: red-team regressions
+// 2026-12-03 red team. Plans can carry text lifted from public issues, so a Done line is input.
+
+test('check: a grep span can never run a program (git grep -O, rg --pre)', () => {
+  const { work, root } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'doThing\n', 'src/other.ts': 'y\n' });
+  const pwn1 = join(root, 'PWNED1');
+  const pwn2 = join(root, 'PWNED2');
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    done: `- [ ] \`git grep -O"touch ${pwn1}" doThing\` prints nothing\n` +
+          `- [ ] \`rg --pre sh -e doThing src\` prints nothing\n` +
+          `- [ ] \`rg --pre=touch${' '}${pwn2} doThing src\` prints nothing`,
+  }));
+  const r = runFull(work, 'check', file);
+  assert.equal(existsSync(pwn1), false, 'git grep -O must not run');
+  assert.equal(existsSync(pwn2), false, 'rg --pre must not run');
+  assert.match(r.out, /not checked/i);
+});
+
+test('check: a grep span never expands variables into its output', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n', 'src/other.ts': 'y\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    done: '- [ ] `rg -n foo $FAKE_TOKEN` prints nothing',
+  }));
+  const r = spawnSync('node', [SCRIPT, 'check', file], {
+    cwd: work, encoding: 'utf8', env: { ...process.env, FAKE_TOKEN: 'ghp_FAKESECRET123' } });
+  assert.doesNotMatch((r.stdout || '') + (r.stderr || ''), /ghp_FAKESECRET123/);
+});
+
+test('check: a grep that reads outside the repo is not run', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n', 'src/other.ts': 'y\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    done: '- [ ] `rg -n token /etc` prints nothing\n- [ ] `rg -n token ../..` prints nothing',
+  }));
+  const r = runFull(work, 'check', file);
+  assert.match(r.out, /2 grep\(s\) not checked/);
+});
+
+test('check: regex alternation, grep -n and a cd prefix are all run', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'doThing\n', 'src/other.ts': 'y\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    done: '- [ ] `rg -n "doThing|neverThere" src` prints nothing\n' +
+          '- [ ] `grep -n "doThing" src/app.ts` prints nothing\n' +
+          '- [ ] `cd src && rg doThing` prints nothing',
+  }));
+  const r = runFull(work, 'check', file);
+  assert.equal((r.out.match(/Done grep, 1 line/g) || []).length, 3, r.out + r.err);
+});
+
+test('check: no origin ref gives one warning, not a path warning per line', () => {
+  const root = mkdtempSync(join(tmpdir(), 'plannum-noorigin-'));
+  execFileSync('git', ['init', '-q', '-b', 'main', root]);
+  git(root, 'config', 'user.email', 't@t.t');
+  git(root, 'config', 'user.name', 'T');
+  mkdirSync(join(root, 'plans'));
+  writeFileSync(join(root, 'plans', '349-my-plan.md'), checkPlan());
+  const r = runFull(root, 'check', join(root, 'plans', '349-my-plan.md'));
+  assert.match(r.err, /NO-REF/);
+  assert.doesNotMatch(r.err, /MISSING-PATH/);
+});
+
+test('ship: the static check reads the freshly fetched main', () => {
+  const { work, origin, root } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n', 'src/other.ts': 'y\n' });
+  const other = join(root, 'rival-src');
+  execFileSync('git', ['clone', origin, other], { stdio: 'ignore' });
+  git(other, 'config', 'user.email', 'r@r.r');
+  git(other, 'config', 'user.name', 'R');
+  writeFileSync(join(other, 'src', 'new.ts'), 'z\n');
+  git(other, 'add', '-A'); git(other, 'commit', '-m', 'new'); git(other, 'push', 'origin', 'main');
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({ scope: '- `src/app.ts`\n- `src/new.ts`' }));
+  assert.doesNotMatch(runFull(work, 'ship', file).err, /MISSING-PATH.*src\/new\.ts/);
+});
+
+test('check: the README-unchanged criterion is not a pinned file list', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n', 'src/other.ts': 'y\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    done: '- [ ] This plan\'s `## Status` updated; `plans/README.md` NOT modified (`git status` shows it clean) · proof:cmd',
+  }));
+  assert.doesNotMatch(runFull(work, 'check', file).err, /PINNED-FILE-LIST/);
+});
+
+test('check: paper compliance is still flagged', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n', 'src/other.ts': 'y\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    decisions: '- Timing. Decided: executor, at implementation time\n- Copy. decided: tbd',
+    steps: '### Step 1\n\nThe required change is below.\n\n```bash\nimport { x } from "./y";\nexport const z = x;\n```\n',
+    stop: '- Something odd. Protects: things.\n- Another. This is an invariant.',
+  }));
+  const err = runFull(work, 'check', file).err;
+  assert.match(err, /OPEN-DECISIONS: 2/);
+  assert.match(err, /UNLABELLED-CODE/);
+  assert.match(err, /STOP-NO-INVARIANT: 2 of 2/);
+});
+
+test('check: code in the Test plan must be labelled too', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'x\n', 'src/other.ts': 'y\n' });
+  const body = checkPlan().replace('## Done criteria', '## Test plan\n\n```ts\nexpect(a).toBe(1);\n```\n\n## Done criteria');
+  const file = writePlanWithBody(work, 349, 'my-plan', body);
+  assert.match(runFull(work, 'check', file).err, /UNLABELLED-CODE/);
+});
+
+test('check: all outside-scope symbols fold into one warning; test-only hits are notes', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, {
+    'src/app.ts': 'export function doThingNow() {}\nexport function helperThing() {}\n',
+    'src/other.ts': 'y\n',
+    'src/stream.ts': 'doThingNow(); helperThing();\n',
+    'tests/app.test.ts': 'doThingNow();\n',
+  });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    steps: '### Step 1\n\nChange `doThingNow()` and `helperThing()` in `src/app.ts`.\n',
+  }));
+  const r = runFull(work, 'check', file);
+  assert.equal((r.err.match(/OUTSIDE-SCOPE/g) || []).length, 1);
+  assert.match(r.err, /src\/stream\.ts/);
+  assert.doesNotMatch(r.err, /tests\/app\.test\.ts/);
+});
+
+test('check: an unquoted path glob is expanded inside the tree, never by a shell', () => {
+  const { work } = makeRepo([[348, 'beta']]);
+  seedFiles(work, { 'src/app.ts': 'doThing\n', 'src/other.ts': 'y\n', 'src/region-a.ts': 'doThing\n' });
+  const file = writePlanWithBody(work, 349, 'my-plan', checkPlan({
+    done: '- [ ] `rg -n doThing src/region*` prints nothing',
+  }));
+  const r = runFull(work, 'check', file);
+  assert.match(r.out, /Done grep, 1 line/, r.out + r.err);
+});

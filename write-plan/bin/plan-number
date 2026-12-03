@@ -51,6 +51,8 @@ function git(cwd, ...args) {
   return execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
+    // ls-tree of a 19k-file repo is ~1.2 MB; the 1 MB default made it fail silently.
+    maxBuffer: 64 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
 }
@@ -570,6 +572,531 @@ function cmdResearch(fileArg) {
   warnResearch(verdict, label, hasVerdict);
 }
 
+// ------------------------------------------------------------------ check
+//
+// Why (2026-12-03): 169 executor PRs from write-plan plans were classified. The top plan
+// defects were a Done grep or pinned code nobody ran (39 plans), a file list that missed a
+// caller (44), logic pinned into a file the executor's PLACE stage refuses to grow (~16), and
+// a Done criterion that pins the changed-file list (34 over-spec). All of it is visible at
+// write time from origin/main, so `check` reads origin/main and reports. Warn-only, like
+// `research`: the loops ship unattended and a hard gate would strand them.
+
+const LARGE_FILE_LINES = 2000;
+const SOURCE_PATH_RE = /^[\w@.-]+(?:\/[\w@.[\]-]+)+\.(?:tsx?|m?jsx?|cjs|css|scss|json|sql|sh|py|swift|rs|toml|ya?ml|html)$/;
+
+/** Body of the first `## <name>` section, or null. Raw text, fences kept. */
+function sectionOf(text, nameRe) {
+  const lines = text.split('\n');
+  let inFence = false;
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*(```|~~~)/.test(lines[i])) inFence = !inFence;
+    if (inFence) continue;
+    if (start === -1 && /^##\s+/.test(lines[i]) && nameRe.test(lines[i].replace(/^##\s+/, ''))) {
+      start = i + 1;
+    } else if (start !== -1 && /^##\s+\S/.test(lines[i])) {
+      return lines.slice(start, i).join('\n');
+    }
+  }
+  return start === -1 ? null : lines.slice(start).join('\n');
+}
+
+const codeSpans = (s) => [...s.matchAll(/`([^`\n]+)`/g)].map((m) => m[1].trim());
+
+/** `src/a.ts:12-40` -> `src/a.ts`; anything that is not a repo path -> null. */
+function asPath(span) {
+  const p = span.replace(/:\d+(?:[-–]\d+)?$/, '').replace(/^\.\//, '');
+  if (p.includes('://') || /^(plans|dist|node_modules|build|out)\//.test(p)) return null;
+  return SOURCE_PATH_RE.test(p) ? p : null;
+}
+
+function filesOnRef(root, ref) {
+  const r = gitQuiet(root, 'ls-tree', '-r', '--name-only', ref);
+  return new Set(r.ok ? r.out.split('\n').filter(Boolean) : []);
+}
+
+/** A plan path as it sits on the ref: as written, or under a one-level app dir (derive-web/). */
+function resolveOnRef(p, files, appDirs) {
+  if (files.has(p)) return p;
+  for (const d of appDirs) if (files.has(`${d}/${p}`)) return `${d}/${p}`;
+  // Plans also name paths relative to the folder under discussion (`hooks/useX.ts` inside
+  // components/canvas). Accept a unique suffix match; ambiguity is not a missing path either.
+  const tail = `/${p}`;
+  for (const f of files) if (f.endsWith(tail)) return f;
+  return null;
+}
+
+/** path -> set of symbols, from one `rg` (or `git grep`) pass over a checked-out tree. */
+function symbolHits(wt, symbols) {
+  const bySym = new Map();
+  if (!symbols.length) return bySym;
+  const pats = symbols.flatMap((s) => ['-e', s]);
+  let r = spawnSyncSafe('rg', ['-o', '-w', '-F', '--no-line-number', '--with-filename',
+    ...pats, '-g', '!plans/**', '-g', '!*.md', '-g', '!*.json', '.'], wt);
+  if (r.status === 2 || /ENOENT/.test(r.err)) {
+    r = spawnSyncSafe('git', ['grep', '-o', '-w', '-F', ...pats, '--', '.', ':!plans', ':!*.md', ':!*.json'], wt);
+  }
+  for (const line of r.out.split('\n')) {
+    const i = line.lastIndexOf(':');
+    if (i <= 0) continue;
+    const file = line.slice(0, i).replace(/^\.\//, '');
+    const sym = line.slice(i + 1);
+    if (!bySym.has(sym)) bySym.set(sym, new Set());
+    bySym.get(sym).add(file);
+  }
+  return bySym;
+}
+
+/** Top-level dirs holding a package.json: where `pnpm` commands and relative paths run. */
+function appDirsOf(files) {
+  return [...files].filter((f) => /^[^/]+\/package\.json$/.test(f)).map((f) => f.split('/')[0]);
+}
+
+function inScopePaths(text) {
+  const scope = sectionOf(text, /^Scope\b/i);
+  if (!scope) return [];
+  const inPart = scope.split(/\*\*Out of scope\*\*|^#+\s*Out of scope/im)[0];
+  return codeSpans(inPart).map(asPath).filter(Boolean);
+}
+
+const EXPECT_EMPTY_RE = /prints nothing|no output|no match|returns nothing|is empty|\b0 matches|zero matches|finds nothing/i;
+const GREP_HEAD_RE = /^(?:cd\s+\S+\s*&&\s*)?(?:rg|grep|git\s+grep)\s/;
+const MAX_GREPS = 15;
+const GREP_TIMEOUT_MS = 20000;
+const GREP_BUDGET_MS = 90000; // all greps together: a plan of slow greps must not hold a session for minutes
+
+/**
+ * Split a span like a POSIX shell would, without ever running one: quotes group, nothing
+ * expands. Returns null on anything a plain argv cannot express (pipes, redirects, $, `, ;).
+ * Why no shell (red team, 2026-12-03): plan text can come from public issues, and `sh -c`
+ * turned a Done line into code execution (`git grep -O<cmd>`) and secret disclosure (`$TOKEN`).
+ */
+function tokenize(span) {
+  const out = [];
+  let cur = '';
+  let quote = null;
+  let any = false;
+  let glob = false;
+  const push = () => {
+    if (cur || any) out.push(glob ? { glob: cur } : cur);
+    cur = ''; any = false; glob = false;
+  };
+  for (const ch of span) {
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (quote === '"' && (ch === '$' || ch === '`')) return null;
+      else cur += ch;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch; any = true;
+    } else if (/\s/.test(ch)) {
+      push();
+    } else if (ch === '*' || ch === '?') {
+      // An unquoted glob: kept, and expanded later inside the tree (expandGlob), never by a shell.
+      cur += ch; any = true; glob = true;
+    } else if (/[|;<>`$(){}~\\]/.test(ch)) {
+      return null;
+    } else {
+      cur += ch; any = true;
+    }
+  }
+  if (quote) return null;
+  push();
+  return out;
+}
+
+/** Expand `dir/name*` against one directory level under cwd. Wildcards only in the last segment. */
+function expandGlob(pattern, cwd) {
+  const slash = pattern.lastIndexOf('/');
+  const dir = slash === -1 ? '.' : pattern.slice(0, slash);
+  const base = slash === -1 ? pattern : pattern.slice(slash + 1);
+  if (/[*?]/.test(dir)) return null;
+  const re = new RegExp('^' + base.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+  let names;
+  try { names = fs.readdirSync(path.join(cwd, dir)); } catch { return []; }
+  return names.filter((n) => re.test(n) && !n.startsWith('.')).sort()
+    .map((n) => (dir === '.' ? n : `${dir}/${n}`));
+}
+
+// Allowlists, not denylists: rg --pre, rg --search-zip, rg --hostname-bin, git grep -O and
+// --no-index all run programs or read outside the tree, and the next such flag is unknown.
+const GREP_FLAGS = {
+  rg: {
+    short: 'nclwiFovxNsSUPHh', value: 'egtTmABC',
+    long: ['line-number', 'count', 'count-matches', 'files-with-matches', 'files-without-match',
+      'ignore-case', 'smart-case', 'case-sensitive', 'word-regexp', 'fixed-strings', 'only-matching',
+      'invert-match', 'line-regexp', 'no-heading', 'no-line-number', 'multiline', 'pcre2', 'hidden',
+      'no-ignore', 'with-filename', 'no-filename'],
+    longValue: ['glob', 'iglob', 'type', 'type-not', 'max-count', 'regexp', 'context', 'before-context', 'after-context'],
+  },
+  grep: {
+    short: 'rRnclwiFEovxshHIP', value: 'eABCm',
+    long: ['recursive', 'line-number', 'count', 'files-with-matches', 'ignore-case', 'word-regexp',
+      'fixed-strings', 'extended-regexp', 'only-matching', 'invert-match', 'line-regexp', 'perl-regexp'],
+    longValue: ['include', 'exclude', 'exclude-dir', 'regexp', 'max-count', 'context'],
+  },
+  'git grep': {
+    short: 'nclwiFEovxhHIP', value: 'eABCm',
+    long: ['line-number', 'count', 'files-with-matches', 'name-only', 'ignore-case', 'word-regexp',
+      'fixed-strings', 'extended-regexp', 'only-matching', 'invert-match', 'perl-regexp', 'untracked'],
+    longValue: ['max-count', 'context'],
+  },
+};
+
+const unsafePath = (t) => t.startsWith('/') || t.startsWith('~') || /(^|\/)\.\.(\/|$)/.test(t);
+
+/** A plan's grep span -> { bin, args, cd } safe to run with no shell, or { reason } why not. */
+function parseGrep(span) {
+  let rest = span.trim();
+  let cd = '';
+  const cdm = /^cd\s+(\S+)\s*&&\s*(.*)$/.exec(rest);
+  if (cdm) {
+    cd = cdm[1];
+    rest = cdm[2];
+    if (unsafePath(cd) || !/^[\w./@-]+$/.test(cd)) return { reason: 'cd outside the repo' };
+  }
+  const toks = tokenize(rest);
+  if (!toks) return { reason: 'needs a shell (pipe, redirect, variable or substitution)' };
+  const globs = toks.filter((t) => typeof t === 'object');
+  if (globs.some((g) => g.glob.startsWith('-') || unsafePath(g.glob))) return { reason: 'glob outside the repo' };
+  let tool;
+  let args;
+  if (toks[0] === 'git' && toks[1] === 'grep') { tool = 'git grep'; args = toks.slice(2); }
+  else if (toks[0] === 'rg' || toks[0] === 'grep') { tool = toks[0]; args = toks.slice(1); }
+  else return { reason: 'not a grep' };
+  const spec = GREP_FLAGS[tool];
+  let positional = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (typeof a === 'object') continue; // a path glob, checked above
+    if (positional || !a.startsWith('-') || a === '-') {
+      if (unsafePath(a) && !(i > 0 && /^-[a-zA-Z]*e$/.test(args[i - 1]))) return { reason: `path outside the repo: ${a}` };
+      continue;
+    }
+    if (a === '--') { positional = true; continue; }
+    if (a.startsWith('--')) {
+      const [name, val] = a.slice(2).split(/=(.*)/s);
+      if (spec.long.includes(name) && val === undefined) continue;
+      if (spec.longValue.includes(name)) { if (val === undefined) i++; continue; }
+      return { reason: `flag not allowed: --${name}` };
+    }
+    const chars = a.slice(1);
+    for (let k = 0; k < chars.length; k++) {
+      const c = chars[k];
+      if (/\d/.test(c) && tool !== 'rg') continue; // grep -3 context shorthand
+      if (spec.value.includes(c)) { if (k === chars.length - 1) i++; break; }
+      if (!spec.short.includes(c)) return { reason: `flag not allowed: -${c}` };
+    }
+  }
+  const bin = tool === 'git grep' ? 'git' : tool;
+  return { bin, args: tool === 'git grep' ? ['grep', ...args] : args, cd };
+}
+
+/** Done-criterion and Verify greps whose result on main tells you something. */
+function plannedGreps(text) {
+  const out = [];
+  const done = sectionOf(text, /^Done criteria\b/i) || '';
+  const steps = sectionOf(text, /^Steps\b/i) || '';
+  const lines = [
+    ...done.split('\n').map((l) => ({ l, where: 'Done' })),
+    ...steps.split('\n').filter((l) => /verify/i.test(l)).map((l) => ({ l, where: 'Verify' })),
+  ];
+  for (const { l, where } of lines) {
+    for (const span of codeSpans(l)) {
+      if (!GREP_HEAD_RE.test(span)) continue;
+      out.push({ cmd: span, where, expectEmpty: EXPECT_EMPTY_RE.test(l), parsed: parseGrep(span) });
+    }
+  }
+  return out;
+}
+
+const SAFE_ENV = () => ({ PATH: process.env.PATH || '/usr/bin:/bin', LC_ALL: 'C', HOME: os.tmpdir(), GIT_CONFIG_NOSYSTEM: '1' });
+
+function runGrep(parsed, cwds) {
+  let last = null;
+  for (const base of cwds) {
+    const cwd = parsed.cd ? path.join(base, parsed.cd) : base;
+    if (!fs.existsSync(cwd)) continue;
+    const args = [];
+    for (const a of parsed.args) {
+      if (typeof a !== 'object') { args.push(a); continue; }
+      const hits = expandGlob(a.glob, cwd);
+      if (hits === null) return { status: 2, out: '', err: `glob too complex to expand safely: ${a.glob}` };
+      args.push(...(hits.length ? hits : [a.glob]));
+    }
+    const r = spawnSyncSafe(parsed.bin, args, cwd, { env: SAFE_ENV(), timeout: GREP_TIMEOUT_MS });
+    last = r;
+    if (r.timedOut) return r; // never retry a hang in the next cwd
+    // Exit 2 = error. Retry in the next cwd only when the error is a path that is not there.
+    if (r.status !== 2 || !/no such file|not found|did not match|no such path/i.test(r.err)) return r;
+  }
+  return last || { status: 2, out: '', err: 'no directory to run in' };
+}
+
+function spawnSyncSafe(bin, args, cwd, { env, timeout = 60000 } = {}) {
+  const { spawnSync } = require('child_process');
+  // stdin closed: rg and grep read stdin instead of the tree when it is a pipe.
+  const r = spawnSync(bin, args, { cwd, env: env || process.env, encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'],
+    killSignal: 'SIGKILL', maxBuffer: 256 * 1024 * 1024 });
+  const timedOut = r.error && r.error.code === 'ETIMEDOUT';
+  return { status: r.status === null ? 2 : r.status, timedOut, out: r.stdout || '',
+    err: timedOut ? `timed out after ${timeout / 1000}s` : (r.stderr || (r.error ? String(r.error) : '')) };
+}
+
+const SYMBOL_CAP = 20;
+
+/** Identifiers the Steps name in prose (not paths, not plain words). */
+function stepSymbols(text) {
+  const steps = stripFences(sectionOf(text, /^Steps\b/i) || '');
+  const syms = new Set();
+  for (const span of codeSpans(steps)) {
+    const s = span.replace(/\(\)$/, '').replace(/^\./, '');
+    if (!/^[A-Za-z_$][\w$]{5,}$/.test(s)) continue;
+    if (!/[a-z][A-Z]|_[a-z]|^[A-Z][a-z]+[A-Z]/.test(s)) continue; // camelCase, snake_case, PascalCase
+    syms.add(s);
+  }
+  return [...syms];
+}
+
+const SHELL_LANGS = /^(bash|sh|shell|console|zsh|fish|text|txt|diff|sql)$/;
+const CODE_LINE = /^\s*(import|export|const|let|var|function|class|interface|type|async|await|return|expect|describe|it|test)\b|=>|\)\s*;\s*$|\{\s*$/;
+const LABEL_LINE = /^\s*(?:[-*]\s+)?\*\*(Required|Sketch)\*\*/i;
+
+/** Fenced code blocks in Steps and Test plan that carry no Required/Sketch label line. */
+function unlabelledCode(text) {
+  let count = 0;
+  for (const name of [/^Steps\b/i, /^Test plan\b/i]) {
+    const lines = (sectionOf(text, name) || '').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const m = /^\s*(```|~~~)\s*([\w-]*)/.exec(lines[i]);
+      if (!m) continue;
+      const lang = m[2].toLowerCase();
+      let j = i + 1;
+      while (j < lines.length && !new RegExp(`^\\s*${m[1]}\\s*$`).test(lines[j])) j++;
+      const body = lines.slice(i + 1, j);
+      // A shell fence holding source code is code: the language tag is not trusted on its own.
+      const looksCode = body.some((l) => CODE_LINE.test(l));
+      const shell = !looksCode && (SHELL_LANGS.test(lang) || !lang);
+      if (!shell) {
+        const before = lines.slice(0, i).filter((l) => l.trim()).slice(-3);
+        if (!before.some((l) => LABEL_LINE.test(l))) count++;
+      }
+      i = j;
+    }
+  }
+  return count;
+}
+
+function bulletsOf(section) {
+  return (section || '').split('\n').filter((l) => /^\s*(?:[-*]|\d+\.)\s+\S/.test(l));
+}
+
+// "Decided: Eden, 2026-12-03". The decider is a person, never the executor or a placeholder.
+const DECIDED_RE = /Decided:\s*(?!executor\b|the executor\b|tbd\b|later\b|n\/a\b)[A-Z][\w .'-]*,\s*\d{4}-\d{2}-\d{2}/;
+// "Protects: <at least four words>" so "Protects: things." does not pass.
+const PROTECTS_RE = /Protects:\s*(?:\S+\s+){3,}\S+/i;
+
+function refExists(root, ref) {
+  return gitQuiet(root, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`).ok;
+}
+
+let activeWorktree = null;
+function cleanupOnSignal(sig) {
+  if (activeWorktree) {
+    gitQuiet(activeWorktree.root, 'worktree', 'remove', '--force', activeWorktree.wt);
+    fs.rmSync(activeWorktree.tmp, { recursive: true, force: true });
+    // An add interrupted halfway leaves a registration whose directory is gone; prune drops it.
+    gitQuiet(activeWorktree.root, 'worktree', 'prune');
+  }
+  process.exit(sig === 'SIGINT' ? 130 : 143);
+}
+
+/**
+ * Lint a plan against origin/main. `run: false` skips the slow parts (worktree greps and the
+ * symbol scan) so `ship` can call it on every push.
+ */
+function checkPlanText(root, text, ref, { run = true } = {}) {
+  const warnings = [];
+  const notes = [];
+  const w = (kind, msg) => warnings.push(`${kind}: ${msg}`);
+  const haveRef = refExists(root, ref);
+  if (!haveRef) {
+    w('NO-REF', `${ref} does not exist here (offline or no remote). Path, size, grep and caller checks skipped.`);
+  }
+  const files = haveRef ? filesOnRef(root, ref) : new Set();
+  const appDirs = appDirsOf(files);
+
+  // 1. Paths the plan names must exist, unless the plan says it creates them.
+  const missing = new Set();
+  if (haveRef) {
+    for (const line of stripFences(text).split('\n')) {
+      if (/\b(create[sd]?|new|added by this plan|does not exist yet|add a|adds a)\b/i.test(line)) continue;
+      for (const span of codeSpans(line)) {
+        const p = asPath(span);
+        if (p && !resolveOnRef(p, files, appDirs)) missing.add(p);
+      }
+    }
+  }
+  for (const p of missing) w('MISSING-PATH', `\`${p}\` is not on ${ref}. Fix the path, or mark the line "(create)".`);
+
+  // 2. In-scope files the executor's PLACE stage will refuse to grow.
+  const scopedOnRef = haveRef
+    ? inScopePaths(text).map((p) => resolveOnRef(p, files, appDirs)).filter(Boolean)
+    : [];
+  for (const p of scopedOnRef) {
+    const r = gitQuiet(root, 'cat-file', '-p', `${ref}:${p}`);
+    const n = r.ok ? r.out.split('\n').length : 0;
+    if (n >= LARGE_FILE_LINES) {
+      w('LARGE-FILE', `\`${p}\` has ${n} lines on ${ref}. The executor's PLACE stage allows at most 25 net ` +
+        `added lines here: put new logic in a new module, and pin no code or Done criterion to this file.`);
+    }
+  }
+
+  // 3. Done criteria that pin the changed-file list collide with every needed extra file.
+  for (const l of bulletsOf(sectionOf(text, /^Done criteria\b/i))) {
+    const pins = /git status|only (the )?(three |two |four |\d+ )?in-scope files|no files outside|no other files|lists only|outside the in-scope list/i.test(l);
+    // "plans/README.md NOT modified (git status shows it clean)" is executor contract, not a pin.
+    const readmeOnly = /plans\/README\.md/.test(l) && !/in-scope|outside|only|other files/i.test(l);
+    if (pins && !readmeOnly) {
+      w('PINNED-FILE-LIST', `Done criterion pins the file list: "${l.trim().slice(0, 100)}". ` +
+        `Check behaviour instead; scope is a floor, not a ceiling.`);
+    }
+  }
+
+  // 4. Code in Steps and Test plan must say whether it binds the executor.
+  const unl = unlabelledCode(text);
+  if (unl) w('UNLABELLED-CODE', `${unl} code block(s) in Steps or Test plan have no "**Required**" or "**Sketch**" ` +
+    `label line just above. The executor follows plans verbatim, so an unlabelled sketch becomes a contract.`);
+
+  // 5. Each STOP names the invariant it protects, so the executor can keep the point, not the letter.
+  const stops = bulletsOf(sectionOf(text, /^STOP conditions\b/i));
+  const bare = stops.filter((l) => !PROTECTS_RE.test(l));
+  if (bare.length) w('STOP-NO-INVARIANT', `${bare.length} of ${stops.length} STOP condition(s) lack "Protects: <the invariant, in words>".`);
+
+  // 6. Product decisions are settled before ship, never left to the executor.
+  const decisions = sectionOf(text, /^Open decisions\b/i);
+  if (decisions === null) {
+    w('OPEN-DECISIONS', `no "## Open decisions" section. Write "None." or list each decision with "Decided: <person>, YYYY-MM-DD".`);
+  } else {
+    const open = bulletsOf(decisions).filter((l) => !DECIDED_RE.test(l));
+    if (open.length) w('OPEN-DECISIONS', `${open.length} decision(s) lack "Decided: <person>, YYYY-MM-DD". Settle them with the user before ship.`);
+    else if (!bulletsOf(decisions).length && !/\bnone\b/i.test(decisions)) {
+      w('OPEN-DECISIONS', `"## Open decisions" is empty. Write "None." if nothing is open.`);
+    }
+  }
+
+  if (run && haveRef) {
+    const greps = plannedGreps(text);
+    const runnable = greps.filter((g) => g.parsed.bin).slice(0, MAX_GREPS);
+    const unchecked = greps.filter((g) => !g.parsed.bin);
+    const overCap = greps.filter((g) => g.parsed.bin).length - runnable.length;
+    const allSymbols = stepSymbols(text);
+    const symbols = allSymbols.slice(0, SYMBOL_CAP);
+    const scopeSet = new Set(scopedOnRef);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-check-'));
+    const wt = path.join(tmp, 'wt');
+    const need = runnable.length || symbols.length;
+    // Handlers go in BEFORE the add: a Ctrl-C during `worktree add` left a registered worktree.
+    activeWorktree = { root, wt, tmp };
+    process.once('SIGINT', cleanupOnSignal);
+    process.once('SIGTERM', cleanupOnSignal);
+    const added = need ? gitQuiet(root, 'worktree', 'add', '--detach', wt, ref) : { ok: false, skipped: true };
+    try {
+      if (!added.ok && !added.skipped) {
+        w('NO-WORKTREE', `could not create a worktree at ${ref}; grep baselines and the caller scan were skipped.`);
+      } else if (added.ok) {
+        // 7. Run each Done/Verify grep against main, with no shell, and report the baseline.
+        const deadline = Date.now() + GREP_BUDGET_MS;
+        for (const g of runnable) {
+          if (Date.now() > deadline) {
+            unchecked.push({ ...g, parsed: { reason: `over the ${GREP_BUDGET_MS / 1000}s budget for all greps` } });
+            continue;
+          }
+          const r = runGrep(g.parsed, [wt, ...appDirs.map((d) => path.join(wt, d))]);
+          const n = r.out.split('\n').filter(Boolean).length;
+          if (r.timedOut) {
+            w('SLOW-GREP', `${g.where} \`${g.cmd}\` ran over ${GREP_TIMEOUT_MS / 1000}s on ${ref}. Narrow its paths.`);
+          } else if (r.status === 2) {
+            w('BROKEN-GREP', `${g.where} \`${g.cmd}\` errors on ${ref}: ${firstLine(r.err).slice(0, 160)}`);
+          } else if (g.expectEmpty && n === 0) {
+            w('PASSES-ON-MAIN', `${g.where} \`${g.cmd}\` already prints nothing on ${ref}. ` +
+              `It proves nothing about this change unless it is a deliberate regression guard; say so in the line.`);
+          } else {
+            notes.push(`${g.where} grep, ${n} line${n === 1 ? '' : 's'} on ${ref}: \`${g.cmd}\``);
+          }
+        }
+
+        // 8. Symbols the Steps change that live outside Scope: candidate scope misses.
+        // One pass over the checked-out tree; per-symbol `git grep <ref>` took ~6 s each.
+        const bySym = symbolHits(wt, symbols);
+        const isTest = (p) => /(^|\/)(tests?|__tests__|e2e|probes)\//.test(p) || /\.(test|spec|probe)\.[cm]?[jt]sx?$/.test(p);
+        const blocks = [];
+        for (const sym of symbols) {
+          const hits = [...(bySym.get(sym) || [])].filter((p) => !scopeSet.has(p)).sort();
+          const src = hits.filter((p) => !isTest(p));
+          const tests = hits.length - src.length;
+          if (src.length > 15) {
+            notes.push(`\`${sym}\` appears in ${src.length} source files outside Scope (widely used; check the callers you change).`);
+          } else if (src.length) {
+            blocks.push(`\`${sym}\`${tests ? ` (+${tests} test file${tests === 1 ? '' : 's'})` : ''}:\n` +
+              src.map((p) => `       ${p}`).join('\n'));
+          } else if (tests) {
+            notes.push(`\`${sym}\` is used in ${tests} test file(s) outside Scope; check they still assert the right behaviour.`);
+          }
+        }
+        if (blocks.length) {
+          w('OUTSIDE-SCOPE', `${blocks.length} symbol(s) the Steps change are used in source files outside Scope:\n     ` +
+            blocks.join('\n     ') + `\n     Add each file the change reaches to Scope, or say in Scope why it is unaffected.`);
+        }
+      }
+    } finally {
+      if (added.ok) gitQuiet(root, 'worktree', 'remove', '--force', wt);
+      activeWorktree = null;
+      process.removeListener('SIGINT', cleanupOnSignal);
+      process.removeListener('SIGTERM', cleanupOnSignal);
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+    if (unchecked.length || overCap > 0) {
+      notes.push(`${unchecked.length + Math.max(0, overCap)} grep(s) not checked` +
+        (overCap > 0 ? ` (${overCap} over the cap of ${MAX_GREPS})` : '') + ':\n' +
+        unchecked.map((g) => `       \`${g.cmd}\` — ${g.parsed.reason}`).join('\n'));
+    }
+    if (allSymbols.length > SYMBOL_CAP) {
+      notes.push(`caller scan covered the first ${SYMBOL_CAP} of ${allSymbols.length} symbols in Steps.`);
+    }
+
+    // 9. Recent churn on in-scope files: a merged fix may already cover this.
+    if (scopedOnRef.length) {
+      const r = gitQuiet(root, 'log', ref, '--no-merges', '--since=30.days', '--format=%h %ad %s', '--date=short', '--', ...scopedOnRef);
+      const lines = r.ok ? r.out.split('\n').filter(Boolean) : [];
+      if (lines.length) {
+        notes.push(`${lines.length} commit(s) touched in-scope files in 30 days; read them for a fix that already landed:\n` +
+          lines.slice(0, 5).map((l) => `       ${l}`).join('\n'));
+      }
+    }
+  }
+
+  return { warnings, notes };
+}
+
+function printCheck(label, ref, sha, { warnings, notes }) {
+  process.stdout.write(`check: ${label} against ${ref} (${sha})\n`);
+  for (const n of notes) process.stdout.write(`  · ${n}\n`);
+  for (const x of warnings) process.stderr.write(`  ⚠  ${x}\n`);
+  process.stdout.write(`check: ${warnings.length} warning${warnings.length === 1 ? '' : 's'} (warn only, not blocking)\n`);
+}
+
+function cmdCheck(fileArg) {
+  if (!fileArg) die('usage: plan-number check <plans/NNN-slug.md>');
+  const root = repoRoot();
+  const abs = path.resolve(fileArg);
+  if (!fs.existsSync(abs)) die(`no such plan file: ${fileArg}`);
+  fetch(root);
+  const ref = `origin/${mainBranch(root)}`;
+  const sha = gitQuiet(root, 'log', '-1', '--format=%h, committed %cr', ref);
+  printCheck(`plans/${path.basename(abs)}`, ref, sha.ok ? sha.out : 'unknown',
+    checkPlanText(root, fs.readFileSync(abs, 'utf8'), ref));
+}
+
 // ------------------------------------------------------------------ commands
 
 function cmdNext() {
@@ -656,6 +1183,15 @@ function cmdShip(fileArg, opts = {}) {
   const research = classifyResearch(body);
   const researchVerdict = research.verdict;
   const researchWarned = warnResearch(researchVerdict, `plans/${oldFile}`, research.hasVerdict);
+
+  // Warn-only static check (no worktree greps, no symbol scan): the full run is `check`.
+  // Fetch first: a rival push since the last fetch must not read as a missing path.
+  fetch(root);
+  const staticCheck = checkPlanText(root, body, `origin/${main}`, { run: false });
+  for (const x of staticCheck.warnings) warn(x);
+  if (staticCheck.warnings.length) {
+    warn(`${staticCheck.warnings.length} plan check warning(s) above. Run 'plan-number check' for the full report. Report these to the user.`);
+  }
 
   // Resolve the issue this plan speaks for, BEFORE the push: a bullet-only reference gets a key
   // written into the front matter so the executor and the index see one key, not prose. Which
@@ -842,9 +1378,12 @@ switch (cmd) {
   case 'ship': cmdShip(arg, { closes: flags.includes('--closes'), related: flags.includes('--related') }); break;
   case 'research': cmdResearch(arg); break;
   case 'issue': cmdIssue(arg); break;
+  case 'check': cmdCheck(arg); break;
   default:
     process.stderr.write(
-      'usage: plan-number <next|ghosts|research <file>|issue <file>|ship <file>>\n' +
+      'usage: plan-number <next|ghosts|research <file>|check <file>|issue <file>|ship <file>>\n' +
+        '  check <file>    lint the plan against origin/main: run its greps, flag missing paths,\n' +
+        '                  2000+ line files, pinned file lists, unlabelled code, bare STOPs (warn-only)\n' +
         '  next            next free plan number (origin + all refs + untracked local)\n' +
         '  ghosts          untracked local plans that already landed upstream\n' +
         '  research <file> classify the plan\'s ## Research section (warn-only, never blocks)\n' +
