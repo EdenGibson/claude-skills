@@ -406,6 +406,42 @@ Three consequences:
 `boat env set-var` mints a new version and leaves running sandboxes alone
 until `boat env upgrade`.
 
+## Student data on a sandbox
+
+Student data means prod notes, ink and page content. Student data goes to Boat
+for model training only, and only on a sandbox started like the one below.
+Eden granted that exception on 2026-12-03. Eval, scoring and labelling passes
+on student data still run locally under `nice -n 19`.
+
+```bash
+boat new --no-snapshots --no-monitoring --no-env --ttl <seconds> [--from <name>]
+```
+
+| Flag | Effect |
+|---|---|
+| `--no-snapshots` | Boat never snapshots the disk. A stop erases the sandbox |
+| `--no-monitoring` | Boat keeps no command output, process list or CPU samples |
+| `--no-env` | The sandbox gets none of Eden's stored secrets |
+| `--ttl` | Covers the whole run. The 3600s default stop erases the job |
+
+Do not turn on account-wide ZDR. `boat data-retention enable` deletes every
+saved snapshot, about 56GB on 2026-12-03, `playwright` included. ZDR also still
+snapshots a running sandbox, so ZDR keeps more than `--no-snapshots` does.
+
+Rules for the run:
+
+- **`--from` only from a clean image.** The saved snapshot must hold toolchain
+  only. Never save a snapshot of a sandbox that held student data. Boat refuses
+  a save on a `--no-snapshots` sandbox anyway.
+- **Any stop loses the job.** An auto-stop, an empty wallet or a host fault
+  erases the disk, and Boat cannot rebuild it. Check `boat limits` for wallet
+  headroom first, and copy checkpoints home as the run goes.
+- **Results home, then delete.** `boat scp` the model and logs home, then run
+  `boat delete <id> --yes` and confirm with `boat deletion status`.
+- **Live data sits on Boat's disks.** Boat runs machines in Germany, Finland
+  and France. Boat signs no DPA by default, and SOC 2 is in progress (cited,
+  docs.boat.dev/compliance, 2026-12-03).
+
 ## Signing in
 
 The CLI reads `~/.config/ascii/boat/config.json`. Boat's installer writes
