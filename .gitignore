@@ -20,3 +20,8 @@ venv/
 .claude/
 synced/
 *.mp4
+
+# Trash bins written by tools
+.trash/
+# worklog is its own git repo (no remote); track it there
+worklog/

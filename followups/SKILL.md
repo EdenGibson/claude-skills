@@ -1,21 +1,23 @@
 ---
 name: followups
-description: Use at the end of a work session or when handing off to the next one. Triggers - "/followups", "wrap up", "wrap it up", "what's left", "where did we land", "recap", "what should we do next", "where does this go from here", or just before /clear or ending a session. Produces a forward-facing handoff (Done / Open / Next / Directions / Worth knowing), printed in chat only and written in plain /bro language. Do not use mid-task with active in-progress todos, or when the user wants a persisted plan file (use plans/ or the improve skill instead).
+description: Give a close-session verdict and a short, paste-ready handoff in chat. Use for /followups, /skill:followups, "wrap up", "finish up", "what's left", "where did we land", "recap", "what should we do next", "where does this go from here", or before ending or clearing a session. An explicit request to stop or hand off includes unfinished work. If "finish up" clearly means finish an active task, do the work instead. Do not use to write a plan or when asked to edit this skill.
 user_invocable: true
 ---
 
 # /followups
 
-A forward-facing handoff, not a recap. Produces a short **Done / Open / Next / Directions / Worth knowing** briefing, **printed in chat only**. Write no files.
+A forward-facing handoff, not a recap. Opens with a **Close session?** verdict, then a short **Done / Left to do / Directions / Worth knowing** briefing and a paste-ready prompt for the next session, **printed in chat only**. Write no files.
 
-The recap half is the cheap half. The value is in the last three sections: what to do next, where the work should go, and what a future session would otherwise rediscover the hard way.
+The recap half is the cheap half. The value is in what is left, where the work should go, and what a future session would otherwise rediscover the hard way.
 
-**Write it like `/bro`.** Plain human language, no jargon, the way one person tells another where things stand. The reader should understand every line without opening the code. See "Write each line so it lands" in Step 4.
+**Write it like `/bro`.** Plain human language, no jargon, the way one person tells another where things stand. The reader should understand every line without opening the code. See "Write each line so it lands" in Step 5.
 
 **Core principle: two halves, two standards of proof.**
 
-- **Backward half** (Done, Open) is evidence only. Ground every line in git, todos, or output you saw this session.
-- **Forward half** (Next, Directions, Worth knowing) is where you think ahead. Every item still names the thing in this session that prompted it. A direction with no trigger is slop.
+- **Backward half** (Done, the state part of Left to do) is evidence only. Ground every line in git, todos, or output you saw this session.
+- **Forward half** (the action part of Left to do, Directions, Worth knowing) is where you think ahead. Every item still names the thing in this session that prompted it. A direction with no trigger is slop.
+
+**Assume the next session cannot see this chat.** Verify that important unfinished steps and hard-won facts live in a place it can reopen, such as a plan, PR, commit, migration header or memory note. A transcript or the handoff you are about to print is not a verified copy. Report missing copies without writing them yourself.
 
 ## When to use
 
@@ -24,16 +26,16 @@ The recap half is the cheap half. The value is in the last three sections: what 
 - The user asks where the work goes from here
 - The user types `/followups`
 
-**Do NOT use when:** you are mid-task with active in-progress todos (keep working), or the user wants a durable plan another agent will execute (use `plans/` or the `improve` skill; this skill writes nothing to disk).
+**Do NOT use** to interrupt active work without a wrap-up request, or to write a durable plan. If the user explicitly asks to stop or hand off mid-task, report the in-progress work and how to resume it. The briefing itself is read-only.
 
 ## Step 1 - Gather evidence (batch these in parallel)
 
 Backward:
 
 - `git log --oneline` for commits made this session, `git status` for uncommitted and untracked changes
-- TodoWrite state: which todos are `completed` vs `pending`/`in_progress`
-- Scan the conversation for explicit deferrals: "later", "out of scope", "punt", "skip for now", "follow-up", "TODO", "next session", "we should also"
-- Whether verification (lint / test / build) actually **ran and passed this session**, rather than being attempted or assumed
+- The current todo list if available, and explicit deferrals in the conversation
+- Verification that actually ran and its result. A timeout is not a pass, and a passing check is not evidence that a deploy, merge or push happened.
+- **The last actual briefing**, whether triggered by a slash command or ordinary words. On a repeat, recheck the current verdict and keep any unresolved blocker. Only show new Done items and changed handoff details. Omit an unchanged section rather than renaming it. If the earlier briefing is unavailable, do not invent a delta.
 
 Forward, so the directions rest on something real:
 
@@ -43,17 +45,58 @@ Forward, so the directions rest on something real:
 - Adjacent problems the session bumped into and walked past
 - Anything measured this session that changes a prior assumption
 
-## Step 2 - Classify
+Close-session check. Use the tools of the current harness. Mark a check as not applicable if the session did no work of that kind, or unchecked if it matters and you could not verify it.
 
-| Bucket | Goes here | Standard |
+- **Jobs and schedules.** Check this session's actual shells, agents, workflows, and wakeups. In Pi or Deck, use the task state or process evidence available to you. In Claude, check its background tasks and cron or loop tools if used. For each needed job, verify what owns it and whether it survives closing, not merely whether the PID is alive. `nohup` or `&` alone is not proof. A needed job or follow-up with no verified independent owner blocks a close. An independent job with a confirmed watcher and next check time can go under `Later:`.
+- **Temporary files.** Check session-managed temp locations the work used (including `$CLAUDE_JOB_DIR/tmp` in Claude if set). Name any necessary script, log, result or resume state that would disappear and where to copy it. Don't assume every `/tmp` file has the same lifetime.
+- **Git.** Run `git status --short --branch` and check commits ahead of upstream in the worktrees this session used, not just the current directory. If there is no upstream, check where the commits landed; a failed `@{u}` lookup proves nothing. Separate this session's work from unrelated changes on a shared branch. Never suggest a blanket push that would publish someone else's commits.
+- **Rollouts and approvals.** Check what actually landed and what still depends on a migration, backfill, deploy or decision. If closing would leave someone able to take an unsafe next step, name the dependency and the guard. A pending decision alone is not a close blocker if the question, owner and any required guard are already recorded.
+- **Handoff copies.** Open the exact plan section, PR description/comment, commit, memory note or other durable source before claiming it covers a pending step or finding. A file existing is not enough. Check that the source contains the necessary instruction or reason and will still be accessible from a new session. Name missing material once under the verdict; preserve the substance if it would be hard to recover.
+- **Non-blocking cleanup.** List a leftover only if someone needs to act. A clean worktree or an idle dev server does not by itself make closing unsafe.
+
+## Step 2 - Decide the close-session verdict
+
+Pick exactly one:
+
+| Verdict | When |
+|---|---|
+| **Safe to close** | This session's work is published, deliberately discarded, or explicitly parked in a verified place the user chose to keep. No needed job, schedule, file or handoff detail depends on this session staying open. All relevant checks passed. |
+| **Close after one step** | One small action actually clears all blockers and every other relevant check passed. A single save can cover several chat-only facts. Permission to save or deploy does not itself perform that action. |
+| **Don't close** | Multiple actions are needed, one blocker needs substantial work, or a required check is still unknown. Name the evidence or the missing check. |
+
+Rules for the verdict:
+
+- **A Safe verdict is one line.** Name the checks you ran in that line, for example "git clean and pushed in 2 worktrees, no background jobs, Worth knowing saved to memory". Do not give each passed check its own bullet.
+- **Bullets under the verdict are for blockers and leftovers only.** A blocker gets one bullet with its evidence and its fix. A leftover or a thing to watch gets one bullet starting with "Later:". Keep at most 2 "Later:" bullets; a leftover that needs no action from anyone gets none.
+- **Name each blocker with its evidence.** "3 unpushed commits on `fix/x` (`git log @{u}..`)", never "some work may be lost".
+- **Name what would stop or disappear.** Distinguish confirmed loss from an unverified lifetime. Say whether anything else will pick up the work.
+- **Give the fix for each blocker**, one line, with the command when it is safe and exact. Combine symptoms that one action resolves. Label any required approval. Don't turn an optional experiment or harmless process into a blocker.
+- **Do not fix blockers from this skill.** Pushing, committing or saving memory are separate asks. Offer them; wait for a yes.
+- **Clean worktree left on disk is not a blocker.** Mention it only if the user asked for cleanup.
+- If you could not check something, such as a worktree path you lost, say so. An unchecked item cannot count toward "Safe to close".
+- **Reserve space for every close blocker before optional sections.** Do not make the verdict sound safer to fit the word limit.
+
+## Step 3 - Classify
+
+| Section | Goes here | Standard |
 |---|---|---|
-| **Done** | Work committed, or changed and verified passing this turn | a commit SHA, or a green check you ran this session |
-| **Open** | Uncommitted WIP, pending todos, failing or un-run checks, deferrals | the artifact exists but is not finished or verified |
-| **Next** | Concrete immediate actions, the size of one sitting | drawn from Open and explicit deferrals |
+| **Done** | Up to three new results that matter to the handoff. Report behavior, not a file list. | a commit SHA or an observed result; name missing verification if it changes what the reader can trust |
+| **Left to do** | Material unfinished work not already listed as a blocker. | state, action, owner, and the verified plan, issue or other source to resume from |
 | **Directions** | Upgrade and feature moves the work now points at, bigger than one sitting | each names its trigger from this session |
 | **Worth knowing** | Durable facts a future session would pay to rediscover | a number, a constraint, a dead end, a decision and its reason |
+| **Next session** | One paste-ready prompt for the next session's first action. | required if a next session can act on any blocker or open item, even if Left to do is empty |
 
-If something was done but **not verified**, it goes under Done with `(unverified)`. Never silently promote it. This matches the repo rule: do not call anything done or passing without confirming it this turn.
+A commit proves a change was recorded, not that it works. Label a recorded change with missing evidence `(unverified)` and name the missing check. Put work still being implemented under a blocker or Left to do, not Done.
+
+### Left to do: one line per item, never two
+
+Write each item once, in this order:
+
+- **The state**, one short clause: "PR #5092 conflicts with main, so CI has not run."
+- **The action**: "Rebase `design/golden-textfield` onto main."
+- **Who does it and where to pick it up**: Eden, the next session or another named owner, plus a verified source.
+
+A blocker already named under the verdict does not repeat in Left to do. A fact stated in Left to do does not repeat in Worth knowing. A decision for Eden should say what choice he needs to make, not just "needs approval".
 
 ### Directions: the bar
 
@@ -71,10 +114,11 @@ Rules:
 - **Check before proposing.** If the codebase already does it, or a plan file already covers it, name the plan and drop the idea.
 - **Zero directions is a valid answer.** Some sessions point nowhere. Say nothing rather than manufacture a roadmap.
 - Do not repackage the user's own stated goals back at them.
+- A decision Eden still has to make is a Left to do item, not a direction.
 
 ### Worth knowing: the bar
 
-This is the section that survives `/clear`. Prefer facts that are expensive to re-derive and invisible in the diff:
+Prefer facts that are expensive to re-derive and invisible in the diff:
 
 - A measured number, with its units and its n
 - A refuted approach and why it failed. Dead ends are the most valuable and the most often lost
@@ -82,19 +126,22 @@ This is the section that survives `/clear`. Prefer facts that are expensive to r
 - A decision and the reason behind it, where the code shows the what but not the why
 - A stale claim in a doc or comment that you found to be wrong
 
-If an item would be lost across sessions and belongs in long-term memory, say so in one clause. Do not write the memory file from this skill.
+End each durable fact with its verified location, for example `(in PR #n, rollout notes)`. Put an important unsaved fact in the blocker bullet itself, labelled `(chat only)`, with what to save and where. Do not repeat it in Worth knowing, hide it to get a Safe verdict, or let it downgrade a stronger blocker.
 
-## Step 3 - Cut everything that is not useful
+## Step 4 - Cut everything that is not useful
 
-A line earns its place only if the next session acts differently for having read it. Apply this to every bucket. When in doubt, cut.
+A line earns its place only if the next session acts differently for having read it. Apply this to every section. When in doubt, cut.
 
 | Cut | Why |
 |---|---|
 | Anything `git log`, `git status`, or the diff already shows plainly | The next session reads git anyway |
 | Routine green checks (lint passed, build passed) | Expected state, not information |
+| Passed close-session checks as separate bullets | One verdict line names them all |
 | Which files you touched | Report behaviour, not mechanism |
 | Restated user instructions or the task premise | The next session gets the same prompt |
-| Vague Next items ("improve tests", "clean up") | Not actionable alone |
+| The same fact in two sections | Say it once, in the section where it changes an action |
+| Done items from an earlier briefing in this session | Report new results only; keep unresolved close blockers |
+| Vague Left to do items ("improve tests", "clean up") | Not actionable alone |
 | Work already captured in a `plans/` file or an issue | Name the plan, drop the detail |
 | A direction with no trigger from this session | That is a guess wearing a suit |
 | Generic best practice with no local hook | The next session already knows |
@@ -108,11 +155,46 @@ Keep only:
 - A move the evidence now argues for
 - A fact that cost real time to learn
 
-Empty output is a valid result. Print `Nothing worth carrying forward.` and stop.
+If there are no blockers, leftovers or handoff items, print the verdict, `Nothing worth carrying forward.`, and the `result:` line. Otherwise show the relevant bullets or sections. Never say nothing is worth carrying forward while a blocker remains.
 
-## Step 4 - Print the briefing (in chat, no files)
+## Step 5 - Print the briefing (in chat, no files)
 
-Terse and scannable. Skip empty sections. Done and Open stay one line per item. Directions get two lines each, since a bare title is not arguable. Write the whole briefing the way you would say it to the next person, not the way a status report reads.
+### The template, fixed
+
+Use the exact verdict spellings shown below. Keep section names and order fixed, with plain headings: no bold, no `#`. Skip empty sections. `Paths:` is an optional trailing line, not a heading. The last nonempty line is plain ASCII `result:`, followed by the same verdict in lowercase and one specific reason. No sign-off after it.
+
+```
+Close session? <verdict>. <checks run or key reason, one line>
+- <blocker: evidence. Fix: command>
+- Later: <leftover or thing to watch, with its stop command or who checks it>
+
+Done
+- <behaviour, with SHA>
+
+Left to do
+- <state>. <action>. <owner and source>.
+
+Directions
+- <move>. <trigger>. Estimate: <size>.
+
+Worth knowing
+- <fact> (in <verified source>)
+
+Next session
+> <one paste-ready prompt>
+
+Paths: <path>, <path>
+result: <safe to close | close after one step | don't close>, <one clause>
+```
+
+### Length
+
+- **Draft for 200 words, with a hard cap of 300** including headings, prompt and footer. Count the actual draft, not an estimate. If needed, use `wc -w` on the draft via stdin, with no file writes. If you cannot count, aim well below 200.
+- **Budget the verdict, blocker fixes and prompt first.** Add optional sections only if they change the next action. If over budget, cut Directions, `Later:` and routine Done lines first. Done has at most three bullets. Use one bullet per action, finding or direction.
+
+### The next-session prompt
+
+Write one prompt when the next session has work it can start. Name the exact worktree, branch, PR, plan or artifact needed to find the work, then give the first action, any permission boundary, and a success check. Never rely on "the proposed branch", "as discussed" or the `Paths:` line for essential context. The prompt may restate the chosen action so it can be pasted alone. If only Eden can act, name his action under the verdict or Left to do; don't hand it to another agent.
 
 ### Write each line so it lands
 
@@ -123,10 +205,10 @@ Terse and clear are different goals. Where the two fight, clear wins. Cut a whol
 - **Same thing, same word, every time.** If it is the decode budget, call it the decode budget in every line. A synonym makes the reader stop and ask whether you mean something new.
 - **Known first, new second.** Open with the thing the reader already holds, then attach the new fact to it. "The fixture holds 54 images" comes before "the 54 images decode to 316MB".
 - **One idea per line.** Two clauses carrying new information are two lines.
-- **Numbers carry units, direction, baseline and n.** Write "840MB to 390MB (n=3, simulator)", never "much lower". Label every number measured, cited or estimated.
+- **Measurements carry units and context.** Give the baseline and sample size when known. Label estimates and their basis. Don't invent a sample size or label identifiers like PR numbers as measurements.
 - **Expand an unfamiliar name on first use**, inline, in four words or fewer. Skip this for vocabulary the reader uses daily.
 - **Say what happened, not what it resembles.** Drop the metaphor and name the plain verb.
-- **Paths go on their own trailing line.** Never thread a path through a sentence.
+- **Keep essential paths with the action.** A blocker command, durable source or paste-ready prompt can contain a path. Use `Paths:` only for extra references worth keeping.
 - **Say it the way you would say it out loud.** Read the line back to yourself. If you would not say it to a colleague standing next to you, rewrite it. "The cap runs before paint now" beats "the budget is enforced upstream of the paint boundary".
 - **No jargon. Say what the term means instead.** Write "the test set has no correct answers in it", not "no `ok` slice in the corpus". Write "the model thinks longer", not "higher reasoning effort". Internal names, variable names, provider plumbing and acronyms the reader would have to look up all get translated.
 - **Keep an identifier only when the reader has to type, search or click it.** A commit SHA, a command, a path, a flag or a product name the reader will look for stays exactly as written. Put it at the end of the line, after the plain sentence that explains it.
@@ -144,50 +226,61 @@ Terse and clear are different goals. Where the two fight, clear wins. Cut a whol
 | "errorPerCase == statusPerCase hides false positives" | "the test set has only wrong answers in it, so it can't catch the reader flagging correct work" |
 | "pinned recognition to glm-5.3-flash via Relace" | "the handwriting reader now always uses one model through one provider (c38541df7)" |
 
+### Examples
+
+An unresolved blocker stays visible on a repeat, even if Done and Left to do are empty:
+
 ```
-Done
-- The handwriting reader now always uses one model, glm-5.3-flash, through one provider, Relace (c38541df7)
-- The consent screen now lists Relace as a provider we send data to (3646446b2)
+Close session? Don't close. The scoring job still depends on this shell.
+- The scoring run will stop on close. Fix: preserve its checkpoint, then resume under an independent job owner.
+- Resuming with a changed input list skips cases (chat only). Fix: add the warning to the scoring runbook.
 
-Open
-- Our public page of data processors still names the old provider. That page lives outside the repo, so nobody updated it.
-- One todo left: find out how often the reader marks correct work as wrong.
+Next session
+> In the reader repo on `fix/reader-pin`, use the resume section of `docs/scoring.md` to restart the score from the preserved checkpoint with the same input list. Verify the resumed case count increases without gaps.
 
-Next
-- Update the public data processors page to name Relace.
-- Add correct answers to the test set. Today the test set holds only wrong answers, so it can't catch the reader flagging good work.
+result: don't close, the run and its resume warning are not yet safe.
+```
 
-Directions
-- Pick the provider per job instead of one for everything. Relace reuses cached prompts 85% of the time and costs 5.25x less. DeepInfra reuses none but answers just as fast. Live requests and overnight batches want different providers. Estimate: medium, one server function.
-- Make the test set able to catch false alarms at all. No model test so far could see them, so every accuracy score we have reads too high. Estimate: large, needs newly labelled examples.
+One save clears the only blocker:
+
+```
+Close session? Close after one step. Git is published and no job depends on this session.
+- The scanner silently skips pages with no index (chat only). Fix: save that constraint in the scanner runbook.
+
+result: close after one step, save the scanner constraint.
+```
+
+Recorded follow-up work does not keep a session open:
+
+```
+Close session? Safe to close. The branch is clean and published, no jobs are running, and PR #42 records the iPad check.
+
+Left to do
+- The new import path still needs a device check. Run the large-file probe. Next session, using PR #42's test plan.
 
 Worth knowing
-- How long the model thinks depends on the provider, not the model. Modal's default thinks 12x longer than Z.AI's and cut off 37% of answers, which threw off an early score.
-- How often the cache gets reused also depends on the provider. The 0% figure came from the provider we tested, not the model. Worth saving to memory.
+- The browser probe cannot exercise the system file picker (in PR #42, test plan)
+
+Next session
+> On PR #42's `fix/reader-import` branch, run the large-file probe in the PR test plan on a physical iPad. Record whether the import completes without restarting the app. Do not merge the PR.
+
+result: safe to close, the iPad check can resume from PR #42.
 ```
 
 ## Rules
 
 - **Write no files.** The deliverable is the chat message. Do not save it to `FOLLOWUPS.md`, a plan, or memory. The user chose in-chat output deliberately. If they later want it persisted, that is a separate ask.
-- **No padding.** A two-line wrap-up is fine. Never manufacture Next or Directions items to look thorough.
-- **Each Next item stands alone**, actionable by a fresh session without re-reading this one.
+- **No padding.** Never manufacture Left to do or Directions items.
+- **Each Left to do item stands alone**, actionable by a fresh session without re-reading this one.
 - **Label estimates as estimates.** A confident guess is not a finding.
+- **End with the `result:` line**, every time. Eden's background sessions require it.
 
-## Common mistakes
+## Before you print: self-check
 
-| Mistake | Fix |
-|---|---|
-| "Done: fixed the bug" with no commit or test | Check git and whether the test ran. Unverified goes to Done with `(unverified)`, or to Open. |
-| Directions that are chores ("add tests", "refactor") | Raise the altitude, or cut the item. A direction changes what the product or the architecture does. |
-| Directions invented from vibes | Every direction names the trigger from this session. No trigger, no line. |
-| Five directions instead of three | Rank by leverage, keep the top three, delete the rest. |
-| Proposing what the codebase already has | Check first. If a plan covers it, name the plan instead. |
-| Worth knowing full of things the diff shows | That section is for what the code cannot tell you: numbers, dead ends, reasons. |
-| Writing a file anyway | This skill prints to chat. Persisting is a different task. |
-| Restating the whole session narratively | It is a scannable briefing, not a story. |
-| A bullet that only parses after reading the one above it | Every line stands alone. Name its subject again. |
-| A line opening with a bare "it", "this" or "that" | The reader lost the antecedent at the section break. Name the noun. |
-| "faster", "better", "much lower" | Give the number, the baseline and the n. |
-| Two words for one thing across the briefing | Pick one term and repeat it. Variety costs the reader a re-read. |
-| Writing like a status report instead of talking | Read the line aloud. If you would not say it to a colleague, rewrite it. |
-| Jargon the reader has to decode | Say what it means in plain words. Keep an identifier only if the reader must type or search it. |
+Run these on the finished draft. Fix each failure before printing.
+
+1. Verdict comes from today's checks, including on a repeat. Any unknown required check or chat-only blocker rules out Safe.
+2. All blocker fixes are present. Only one small action with no unknown checks qualifies for Close after one step.
+3. Done contains only new, evidenced results. No result is counted twice or reported as verified without proof.
+4. A fresh session can paste the prompt and start without reading the briefing. If no agent-actionable work is left, omit it.
+5. Count the whole draft: 300 words or fewer. Use only the fixed headings and end with the exact `result:` verdict, matching the opening.
