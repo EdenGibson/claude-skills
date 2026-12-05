@@ -30,6 +30,13 @@ Bash calls keep no shell variables. The commands below use `$RUN`, `$WORK`
 and `$S`. Set all three at the top of every call, with literal paths. `S` is
 this skill's base directory. `WORK` is the work tree.
 
+Delete only by a literal absolute path. Never pass a shell variable to
+`rm`, `git clean` or any other delete, and never put a delete inside a
+heredoc command. Write `rm -f /tmp/cr-ab12/shots/*.png`, never
+`rm -f $OUT/*.png`. Claude Code asks a person before any delete through a
+variable, even in bypass mode, and an unattended loop then stalls on the
+prompt. The undo command below follows the same rule.
+
 ## One run is one loop
 
 A run serves one request, in the user's own words. When its loop ends,
@@ -183,10 +190,11 @@ GIT_INDEX_FILE="$RUN/history/snap.idx" git -C "$WORK" write-tree > "$RUN/history
 
 For work outside git, run `cp -a "$WORK" "$RUN/history/tree-0"` instead.
 Take the same snapshot as `tree-N` after every executor. To undo a destroyed
-round in git, run this undo command:
+round in git, run this undo command. Replace `/abs/work` with the literal
+`WORK` path, since `git clean` deletes:
 ```bash
 export GIT_INDEX_FILE="$RUN/history/undo.idx"
-git -C "$WORK" read-tree "$(cat "$RUN/history/tree-N")" && git -C "$WORK" checkout-index -a -f && git -C "$WORK" clean -fd
+git -C /abs/work read-tree "$(cat "$RUN/history/tree-N")" && git -C /abs/work checkout-index -a -f && git -C /abs/work clean -fd
 ```
 
 ## The loop

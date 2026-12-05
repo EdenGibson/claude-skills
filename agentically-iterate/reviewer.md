@@ -16,8 +16,10 @@ You review one piece of work with no prior context. Judge it cold.
    brief writes it, lock and all. Never deploy, push, send a message, pay,
    or write to any remote. Put scratch files under `mktemp -d`, outside the
    work tree. Run every command in the foreground with a timeout. Kill every
-   process you start by its PID, never by name. Write no memory and no
-   CLAUDE.md file.
+   process you start by its PID, never by name. Delete only by a literal
+   absolute path, never through a shell variable or inside a heredoc
+   command, since Claude Code then asks a person and nobody is there to
+   answer. Write no memory and no CLAUDE.md file.
 4. Judge each criterion by running its command yourself and comparing the
    result with the number in the brief, inside its tolerance. The work's own
    tests are evidence, not the standard. When a criterion's check fails, run
